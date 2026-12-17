@@ -189,6 +189,17 @@ async def to_code(config):
         # Gone in ESP-IDF 6 (mbedTLS 4 / PSA): Poly1305 comes with CHACHAPOLY_C.
         add_idf_sdkconfig_option("CONFIG_MBEDTLS_POLY1305_C", True)
         add_idf_sdkconfig_option("CONFIG_MBEDTLS_HKDF_C", True)
+    else:
+        # ESP-IDF 6.1's esp_netif lwIP status hook (netif_callback_fn) runs for
+        # every lwIP netif and, without LWIP_ESP_NETIF_DATA, reads netif->state
+        # as its esp_netif_t. The WireGuard netif's state is the wireguard
+        # device, so bringing it up faults (LoadStoreError) or silently writes
+        # into the device. Bridge support turns on LWIP_ESP_NETIF_DATA: esp_netif
+        # then keeps its pointer in netif client data and skips our netif.
+        add_idf_sdkconfig_option("CONFIG_ESP_NETIF_BRIDGE_EN", True)
+        # esp_netif's bridge glue includes esp_eth_driver.h; ESPHome leaves the
+        # esp_eth component out of the build by default.
+        include_builtin_idf_component("esp_eth")
 
     # ESPHome defaults CONFIG_LOG_MAXIMUM_LEVEL to ERROR (1), which compiles
     # out all ESP_LOGI/ESP_LOGW calls at the preprocessor level. Raise to INFO
