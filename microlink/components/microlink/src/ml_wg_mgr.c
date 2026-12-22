@@ -2059,7 +2059,19 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
                     /* Check if endpoint actually changed */
                     uint32_t cur_ip_u32 = ip4_addr_get_u32(ip_2_ip4(&cur_ip));
                     uint32_t new_ip_u32 = htonl(pkt->src_ip);
-                    if (cur_ip_u32 != new_ip_u32 || cur_port != pkt->src_port) {
+                    if (ip_addr_isany(&cur_ip)) {
+                        /* The session runs over a relay (it was set up through
+                         * one) and the peer has now answered from this address:
+                         * send there. Until now the stored endpoint was used by
+                         * the next handshake only, so our packets stayed on the
+                         * relay until the peer happened to send something
+                         * directly. Only from the relay to a direct path, never
+                         * between two direct addresses (see below). */
+                        wireguardif_set_endpoint(netif, (u8_t)p->wg_peer_index,
+                                                 &ep_ip, pkt->src_port);
+                        ESP_LOGI(TAG, "WG session with %s moved from the relay to the direct path",
+                                 p->hostname);
+                    } else if (cur_ip_u32 != new_ip_u32 || cur_port != pkt->src_port) {
                         /* Throughput-collapse fix (2026-05-24): peers behind
                          * carrier-grade NAT (here: dk-tailscale-lxc, observed
                          * port flipping every 30-60 s between :41641 and

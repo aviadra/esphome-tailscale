@@ -1313,6 +1313,19 @@ err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip
 	return result;
 }
 
+err_t wireguardif_set_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port) {
+	struct wireguard_peer *peer;
+	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
+	if (result == ERR_OK) {
+		peer->connect_ip = *ip;
+		peer->connect_port = port;
+		// wireguardif_peer_output() uses the relay while either is unset
+		peer->port = port;
+		peer->ip = *ip;
+	}
+	return result;
+}
+
 err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index,
                                   const ip_addr_t *ip, const ip_addr_t *mask) {
 	struct wireguard_peer *peer;

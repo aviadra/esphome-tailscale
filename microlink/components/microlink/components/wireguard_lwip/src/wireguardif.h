@@ -120,6 +120,11 @@ err_t wireguardif_remove_peer(struct netif *netif, u8_t peer_index);
 // Update the "connect" IP of the given peer
 err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port);
 
+// Send this peer's packets to ip:port from now on, keeping the session and its
+// keys. wireguardif_update_endpoint() only stores the address for the next
+// wireguardif_connect(). For an address the peer has just answered from.
+err_t wireguardif_set_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port);
+
 // Add an additional allowed IP/mask to an existing peer (e.g. 0.0.0.0/0 for
 // exit-node routing). The peer's primary allowed_ip set via wireguardif_add_peer
 // remains intact; this just adds another entry to allowed_source_ips[].
