@@ -17,6 +17,7 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 
 ### Fixed
 
+- **Peers no longer ignore the device after a restart.** WireGuard peers drop a handshake whose timestamp is not newer than the last one they saw. The device stored the time its previous run had *started* from, not how far it got, so once its handshake clock was ahead of real time (after any boot without a clock, for example a power cut) every later restart began with timestamps the peers had already seen. Peers with a recent session then ignored its handshakes, session renewals included, until it had been up for longer than the previous time. The stored time is now kept ahead of the timestamps in use (one more NVS write per hour).
 - **A session that was set up over a relay moves to the direct path as soon as it is confirmed.** It used to stay on the relay until the peer sent something directly.
 
 ## [0.5.40] — 2026-12-22
