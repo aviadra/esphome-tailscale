@@ -231,6 +231,10 @@ microlink_t *microlink_init(const microlink_config_t *config) {
     ml->stun_sock = -1;
     ml->stun_sock6 = -1;
     ml->derp.sockfd = -1;
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+    ml->peer_relay.conn.sockfd = -1;
+    ml->peer_relay.enabled = heap_caps_get_total_size(MALLOC_CAP_SPIRAM) != 0;
+#endif
 
     /* Resolve timing (0 = use defaults from #defines) */
     ml->t_disco_heartbeat_ms = ml->config.disco_heartbeat_ms ? ml->config.disco_heartbeat_ms : ML_DISCO_HEARTBEAT_MS;
@@ -550,6 +554,9 @@ esp_err_t microlink_stop(microlink_t *ml) {
      * without invalidating the fd, so each task still closes its own socket
      * in its normal error path and there is no double-close / fd-reuse race. */
     if (ml->derp.sockfd >= 0) shutdown(ml->derp.sockfd, SHUT_RDWR);
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+    if (ml->peer_relay.conn.sockfd >= 0) shutdown(ml->peer_relay.conn.sockfd, SHUT_RDWR);
+#endif
     if (ml->coord_sock >= 0)  shutdown(ml->coord_sock,  SHUT_RDWR);
     /* TLS control-plane connection: coord_sock is -1 and the fd lives inside
      * the esp_tls handle — shut that down too so a blocked esp_tls_conn_read
@@ -652,6 +659,9 @@ void microlink_destroy(microlink_t *ml) {
      * stop/start cycle lost ~650 KB on the reference router. */
     ml_derp_disconnect(ml);
     ml_derp_free_saved_session(ml);
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+    ml_peer_relay_free(ml);
+#endif
     if (ml->h2_acc) { free(ml->h2_acc); ml->h2_acc = NULL; ml->h2_acc_len = 0; }
     if (ml->lp_acc) { free(ml->lp_acc); ml->lp_acc = NULL; ml->lp_acc_len = 0; }
 

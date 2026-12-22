@@ -220,6 +220,26 @@ static inline void ml_cpu_heavy_end(UBaseType_t prio) { (void)prio; }
 #define ML_DERP_RETRY_MAX_MS            60000
 #define ML_DERP_STALE_MS                90000
 
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+/* Second relay connection, to the home region of peers that use another one
+ * than we do (ml_peer_relay_t). */
+#define ML_PEER_RELAY_STACK             (8 * 1024)   /* the home relay's tasks peak at ~4.6K */
+#define ML_PEER_RELAY_PRIO              4            /* below the home relay's tasks */
+#define ML_PEER_RELAY_CORE              0
+#define ML_PEER_RELAY_QUEUE_DEPTH       16
+#define ML_PEER_RELAY_MIN_INTERNAL      (32 * 1024)  /* free internal RAM needed to dial */
+#define ML_PEER_RELAY_CONNECT_MS        8000         /* TCP connect */
+#define ML_PEER_RELAY_FIRST_MS          30000        /* a new peer gets this long to reach us first */
+#define ML_PEER_RELAY_BACKOFF_MAX_MS    1800000      /* 30 s, 1 min, 2 min ... between dials for one peer */
+#define ML_PEER_RELAY_DEMAND_MS         10000        /* traffic this recent dials at once, and again after this long... */
+#define ML_PEER_RELAY_DEMAND_STEPS      5            /* ...doubling this many times (to 320 s) while the peer does not answer */
+#define ML_PEER_RELAY_ATTEMPT_MS        20000        /* a contacted peer gets this long to answer and find a direct path */
+#define ML_PEER_RELAY_IDLE_MS           30000        /* relayed data keeps the connection open this long */
+#define ML_PEER_RELAY_LINGER_MS         3000
+#define ML_PEER_RELAY_RETRY_MIN_MS      15000        /* after a failed connect, doubling up to... */
+#define ML_PEER_RELAY_RETRY_MAX_MS      480000
+#endif
+
 /* Large tailnet buffer sizes (PSRAM-allocated, configurable via menuconfig) */
 #define ML_H2_BUFFER_SIZE       (CONFIG_ML_H2_BUFFER_SIZE_KB * 1024)
 #define ML_JSON_BUFFER_SIZE     (CONFIG_ML_JSON_BUFFER_SIZE_KB * 1024)
@@ -313,6 +333,8 @@ typedef struct {
     uint16_t src_port;          /* Source port (for UDP packets) */
     uint8_t src_pubkey[32];     /* Source peer key (for DERP packets) */
     bool via_derp;              /* true if received via DERP, false if direct UDP */
+    uint16_t via_region;        /* DERP region it came through (via_derp only) */
+    bool peer_gone;             /* not a packet: that region's relay says src_pubkey is not there (data NULL) */
 } ml_rx_packet_t;
 
 /* Coordination command */
@@ -396,7 +418,18 @@ typedef struct {
         bool is_ipv6;
     } endpoints[ML_MAX_ENDPOINTS];
     int endpoint_count;
-    uint16_t derp_region;
+    uint16_t derp_region;           /* The peer's home relay */
+    uint16_t derp_route;            /* The relay its last relayed packet came through; 0 = none, or it left there */
+
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+    /* Contact through the peer's own relay (peer_relay_service in ml_wg_mgr.c) */
+    uint16_t relay_region;          /* derp_region the fields below are about */
+    uint8_t relay_step;             /* dials without getting a direct path: back-off exponent */
+    uint8_t relay_fails;            /* contacts in a row that brought no session: the same for a peer with traffic */
+    bool relay_contacted;           /* contacted on the connection that is open now */
+    bool relay_gone;                /* its relay answered that it is not there */
+    uint64_t relay_last_ms;         /* last dial for this peer or contact with it; 0 = never */
+#endif
 
     /* DISCO state (rate limiting) */
     uint64_t last_ping_sent_ms;     /* Last DISCO ping we sent */
@@ -521,6 +554,7 @@ typedef struct {
 
 typedef struct {
     int sockfd;                     /* Raw TCP socket */
+    uint16_t region;                /* DERP region it is (or was last) connected to, 0 = never */
     mbedtls_ssl_context ssl;        /* TLS context (owned exclusively by DERP I/O task) */
     mbedtls_ssl_config ssl_conf;
 #ifdef ML_MBEDTLS_LEGACY_RNG
@@ -537,6 +571,62 @@ typedef struct {
     mbedtls_ssl_session saved_session;
     bool have_saved_session;
 } ml_derp_conn_t;
+
+/* How a packet for a peer goes out when it has to be relayed */
+typedef enum {
+    ML_DERP_ROUTE_HOME,             /* our home relay */
+    ML_DERP_ROUTE_PEER,             /* the second connection, to the peer's relay */
+    ML_DERP_ROUTE_NONE,             /* the peer is on another relay and that one is not open */
+} ml_derp_route_t;
+
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+/* Second relay connection.
+ *
+ * A peer can be reached over DERP at its own home region. It also is at ours
+ * while it is connected there, which it is only after it had something to send
+ * to us. So with nothing but our home relay we could answer a peer that uses
+ * another region, but never contact it: its CallMeMaybe, pings and handshakes
+ * ended at a relay that does not know it (PeerGone).
+ *
+ * The reference client connects to the peer's region on demand and closes that
+ * connection when it was unused for a minute (magicsock
+ * derpWriteChanForRegion, cleanStaleDerp). Here one such connection exists at a
+ * time. wg_mgr, which owns the peers, decides which region it goes to and
+ * when it ends (peer_relay_service); the connection runs in a task of its own
+ * that lives as long as it does (ml_peer_relay_task). */
+typedef enum {
+    ML_PEER_RELAY_IDLE = 0,         /* no connection, no task */
+    ML_PEER_RELAY_DIALING,          /* task started, not connected yet */
+    ML_PEER_RELAY_UP,               /* connected, packets can be queued */
+    ML_PEER_RELAY_DONE,             /* the task is finished with it, wg_mgr has not looked yet */
+} ml_peer_relay_state_t;
+
+typedef struct {
+    bool enabled;                   /* set at init: the board has PSRAM */
+    int state;                      /* ml_peer_relay_state_t, atomic. wg_mgr: IDLE -> DIALING, DONE -> IDLE; the task: the rest */
+    volatile bool close_req;        /* wg_mgr: finish */
+    ml_derp_conn_t conn;            /* the task's, while it runs */
+    QueueHandle_t tx_queue;         /* any -> relay task; created for the first dial */
+
+    /* Set by wg_mgr before it starts the task */
+    char host[64];
+    char ipv4[16];                  /* from the DERPMap: no DNS lookup needed */
+    uint16_t port;
+    uint64_t dial_ms;
+
+    /* Set by the task before it reports UP */
+    bool was_up;
+    uint64_t up_ms;
+
+    volatile uint32_t last_data_ms; /* last relayed WireGuard data (not handshakes or keepalives), low 32 bits of ml_get_time_ms() */
+
+    /* wg_mgr only */
+    uint64_t next_dial_ms;
+    uint8_t fail_step;              /* connects that failed in a row */
+    uint64_t unneeded_ms;           /* nothing needs the connection since; 0 = something does */
+    uint64_t last_service_ms;
+} ml_peer_relay_t;
+#endif
 
 /* ============================================================================
  * Main Context
@@ -612,6 +702,9 @@ struct microlink_s {
     /* DERP connection (owned exclusively by DERP I/O task after connect) */
     /* Connection setup by coord task, then handed to DERP I/O task */
     ml_derp_conn_t derp;
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+    ml_peer_relay_t peer_relay;         /* second relay connection, for peers homed elsewhere */
+#endif
 
     /* Sockets for net_io select() loop */
     int disco_sock4;                    /* UDP socket for DISCO + direct WG */
@@ -837,8 +930,18 @@ void ml_rotate_node_key(microlink_t *ml);
 
 /* ml_derp.c: drop the TLS session saved for resumption (destroy path). */
 void ml_derp_free_saved_session(microlink_t *ml);
+/* Relay a packet to a peer. ESP_ERR_NOT_FOUND: dropped, no relay that reaches
+ * this peer is open (ML_DERP_ROUTE_NONE). */
 esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
                               const uint8_t *data, size_t len);
+/* Which relay reaches this peer now. Any task. */
+ml_derp_route_t ml_derp_route(const microlink_t *ml, const ml_peer_t *p);
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+/* Start connecting to `region`; wg_mgr only, in state IDLE. ESP_ERR_NOT_FOUND:
+ * the DERPMap has no relay for it. ESP_ERR_NO_MEM: not now. */
+esp_err_t ml_peer_relay_dial(microlink_t *ml, uint16_t region);
+void ml_peer_relay_free(microlink_t *ml);
+#endif
 
 /* ml_coord.c */
 void ml_coord_task(void *arg);

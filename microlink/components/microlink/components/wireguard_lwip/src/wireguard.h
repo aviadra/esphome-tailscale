@@ -201,6 +201,9 @@ struct wireguard_peer {
 	// unanswered. wireguard-go's timerNewHandshake: armed by data (not keepalives),
 	// disarmed by anything authenticated from the peer, fires after 15 s.
 	uint32_t last_data_tx;
+	// Last time the IP stack had a packet for this peer, sent or not (no keys
+	// yet, no way to reach the peer); 0 = never. Keepalives do not count.
+	uint32_t last_output;
 
 	// We set this flag on RX/TX of packets if we think that we should initiate a new handshake
 	bool send_handshake;

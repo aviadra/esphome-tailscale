@@ -15,6 +15,10 @@
  * When queue is full, dequeue oldest packet and retry up to 3 times.
  * If still full, drop the new packet.
  *
+ * Peers whose home relay is another one than ours are reached over a second,
+ * short-lived connection with a task of its own (ml_peer_relay_task; see
+ * ml_peer_relay_t).
+ *
  * Reference: tailscale/wgengine/magicsock/derp.go (runDerpWriter)
  *            tailscale/derp/derphttp/derphttp_client.go
  */
@@ -300,14 +304,28 @@ static pkt_type_t classify_packet(const uint8_t *data, size_t len) {
     return PKT_UNKNOWN;
 }
 
-static void route_derp_packet(microlink_t *ml, uint8_t *data, size_t len,
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+/* WireGuard transport data with something in it. A keepalive is 32 bytes. */
+static bool is_wg_payload(const uint8_t *data, size_t len) {
+    return len > 32 && data[0] == 0x04 && data[1] == 0 && data[2] == 0 && data[3] == 0;
+}
+#endif
+
+static void route_derp_packet(microlink_t *ml, const ml_derp_conn_t *c,
+                               uint8_t *data, size_t len,
                                const uint8_t *src_pubkey) {
     pkt_type_t type = classify_packet(data, len);
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+    if (c == &ml->peer_relay.conn && is_wg_payload(data, len)) {
+        ml->peer_relay.last_data_ms = (uint32_t)ml_get_time_ms();
+    }
+#endif
 
     ml_rx_packet_t pkt = {
         .data = data,
         .len = len,
         .via_derp = true,
+        .via_region = c->region,
     };
     memcpy(pkt.src_pubkey, src_pubkey, 32);
 
@@ -334,7 +352,7 @@ static void dispatch_derp_frame(microlink_t *ml, ml_derp_conn_t *c, uint8_t fram
                      (int)payload_len,
                      src_key[0], src_key[1], src_key[2], src_key[3],
                      payload_len > 0 ? payload[0] : 0xFF);
-            route_derp_packet(ml, payload, payload_len, src_key);
+            route_derp_packet(ml, c, payload, payload_len, src_key);
             return;  /* payload ownership transferred */
         }
         break;
@@ -360,6 +378,17 @@ static void dispatch_derp_frame(microlink_t *ml, ml_derp_conn_t *c, uint8_t fram
             ESP_LOGI(TAG, "DERP PeerGone: %02x%02x%02x%02x (len=%d)",
                      payload[0], payload[1], payload[2], payload[3],
                      (int)payload_len);
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+            /* wg_mgr owns the peers. Lost when the queue is full: the next
+             * packet to that peer brings another one. */
+            ml_rx_packet_t gone = {
+                .via_derp = true,
+                .via_region = c->region,
+                .peer_gone = true,
+            };
+            memcpy(gone.src_pubkey, payload, 32);
+            xQueueSend(ml->disco_rx_queue, &gone, 0);
+#endif
         }
         break;
 
@@ -466,10 +495,51 @@ static int poll_derp_read(microlink_t *ml, ml_derp_conn_t *c) {
  * DERP TX Queue Processing
  * ========================================================================== */
 
+/* Which relay reaches a peer: ours when the peer uses the same one, or when its
+ * last relayed packet came through ours (it is connected there, having something
+ * to say to us; reference client: derpRoute). Any other peer only at its own. */
+ml_derp_route_t ml_derp_route(const microlink_t *ml, const ml_peer_t *p) {
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+    const ml_peer_relay_t *r = &ml->peer_relay;
+    uint16_t home = ml->derp.region;
+    if (r->enabled && home != 0 && p->derp_region != 0 && p->derp_region != home &&
+        p->derp_route != home && !ml_at_socket_is_ready()) {
+        if (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE) == ML_PEER_RELAY_UP && r->conn.connected &&
+            (r->conn.region == p->derp_region || r->conn.region == p->derp_route)) {
+            return ML_DERP_ROUTE_PEER;
+        }
+        return ML_DERP_ROUTE_NONE;
+    }
+#else
+    (void)ml;
+    (void)p;
+#endif
+    return ML_DERP_ROUTE_HOME;
+}
+
 /* Queue a packet for DERP TX with backpressure */
 esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
                               const uint8_t *data, size_t len) {
     if (!ml || !dest_key || !data || len == 0) return ESP_ERR_INVALID_ARG;
+
+    QueueHandle_t queue = ml->derp_tx_queue;
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+    if (ml->peer_relay.enabled) {
+        for (int i = 0; i < ml->peer_count; i++) {
+            const ml_peer_t *p = &ml->peers[i];
+            if (!p->active || memcmp(p->public_key, dest_key, 32) != 0) continue;
+            ml_derp_route_t route = ml_derp_route(ml, p);
+            if (route == ML_DERP_ROUTE_NONE) return ESP_ERR_NOT_FOUND;
+            if (route == ML_DERP_ROUTE_PEER) {
+                queue = ml->peer_relay.tx_queue;
+                if (is_wg_payload(data, len)) {
+                    ml->peer_relay.last_data_ms = (uint32_t)ml_get_time_ms();
+                }
+            }
+            break;
+        }
+    }
+#endif
 
     /* Relay buffer goes to SPIRAM (not DMA, not latency-critical): with a
      * deeper TX queue this can hold ~64 × ~1.3KB in-flight — keep it off the
@@ -490,18 +560,18 @@ esp_err_t ml_derp_queue_send(microlink_t *ml, const uint8_t *dest_key,
     bool is_wg_handshake = (len >= 4 && (data[0] == 0x01 || data[0] == 0x02));
 
     /* Try to send to queue */
-    if ((is_wg_handshake ? xQueueSendToFront(ml->derp_tx_queue, &item, 0)
-                         : xQueueSend(ml->derp_tx_queue, &item, 0)) == pdTRUE) {
+    if ((is_wg_handshake ? xQueueSendToFront(queue, &item, 0)
+                         : xQueueSend(queue, &item, 0)) == pdTRUE) {
         return ESP_OK;
     }
 
     /* Queue full - backpressure: drop oldest, retry up to 3 times */
     for (int i = 0; i < 3; i++) {
         ml_derp_tx_item_t dropped;
-        if (xQueueReceive(ml->derp_tx_queue, &dropped, 0) == pdTRUE) {
+        if (xQueueReceive(queue, &dropped, 0) == pdTRUE) {
             free(dropped.data);  /* Drop oldest */
         }
-        if (xQueueSend(ml->derp_tx_queue, &item, 0) == pdTRUE) {
+        if (xQueueSend(queue, &item, 0) == pdTRUE) {
             return ESP_OK;
         }
     }
@@ -1287,6 +1357,7 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
     ESP_LOGI(TAG, "[TIMING] DERP TCP connect: %lld ms", (t_derp_tcp - t_derp_dns) / 1000);
 
     int64_t t_derp_tls = t_derp_tcp;
+    ml->derp.region = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;
     if (derp_session_open(ml, &ml->derp, sock, derp_host, &t_derp_tls) != ESP_OK) {
         return ESP_FAIL;
     }
@@ -1339,3 +1410,195 @@ void ml_derp_disconnect(microlink_t *ml) {
 
     ESP_LOGI(TAG, "DERP disconnected");
 }
+
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+/* ============================================================================
+ * Peer Relay: second connection, to the home region of peers homed elsewhere
+ * (see ml_peer_relay_t; peer_relay_service() in ml_wg_mgr.c runs it)
+ * ========================================================================== */
+
+static bool peer_relay_cancelled(microlink_t *ml) {
+    return ml->peer_relay.close_req ||
+           (xEventGroupGetBits(ml->events) & ML_EVT_SHUTDOWN_REQUEST) != 0;
+}
+
+/* TCP connect with a deadline. A blocking connect() only returns when lwIP has
+ * used up its SYN retries, which takes over a minute, and microlink_stop() waits
+ * 15 s for the tasks. Returns the socket (blocking again), -1 on failure. */
+static int peer_relay_tcp_connect(microlink_t *ml, const struct sockaddr *addr, socklen_t addr_len) {
+    int sock = ml_socket(addr->sa_family, SOCK_STREAM, 0);
+    if (sock < 0) return -1;
+    ml_bind_sock_to_upstream(ml, sock);
+
+    int flags = ml_fcntl(sock, F_GETFL, 0);
+    ml_fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+    int ret = ml_connect(sock, addr, addr_len);
+    if (ret < 0 && errno == EINPROGRESS) {
+        uint64_t start = ml_get_time_ms();
+        while (!peer_relay_cancelled(ml) && ml_get_time_ms() - start < ML_PEER_RELAY_CONNECT_MS) {
+            fd_set wr;
+            FD_ZERO(&wr);
+            FD_SET(sock, &wr);
+            struct timeval tv = { .tv_sec = 0, .tv_usec = 100000 };
+            int n = ml_select_fds(sock + 1, NULL, &wr, NULL, &tv);
+            if (n == 0) continue;
+            int so_error = 0;
+            socklen_t so_len = sizeof(so_error);
+            if (n > 0 && getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_error, &so_len) == 0 && so_error == 0) {
+                ret = 0;
+            }
+            break;
+        }
+    }
+    if (ret < 0) {
+        ml_close_sock(sock);
+        return -1;
+    }
+    ml_fcntl(sock, F_SETFL, flags);
+    struct timeval tv = { .tv_sec = DERP_CONNECT_TIMEOUT_MS / 1000, .tv_usec = 0 };
+    ml_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    ml_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    return sock;
+}
+
+static esp_err_t peer_relay_open(microlink_t *ml) {
+    ml_peer_relay_t *r = &ml->peer_relay;
+    int sock = -1;
+    struct sockaddr_in a4 = { .sin_family = AF_INET, .sin_port = htons(r->port) };
+    if (r->ipv4[0] && inet_pton(AF_INET, r->ipv4, &a4.sin_addr) == 1) {
+        sock = peer_relay_tcp_connect(ml, (const struct sockaddr *)&a4, sizeof(a4));
+    } else {
+        struct addrinfo hints = { .ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM };
+        struct addrinfo *res = NULL;
+        char port_str[6];
+        snprintf(port_str, sizeof(port_str), "%u", r->port);
+        if (ml_getaddrinfo(r->host, port_str, &hints, &res) == 0 && res) {
+            sock = peer_relay_tcp_connect(ml, res->ai_addr, res->ai_addrlen);
+            ml_freeaddrinfo(res);
+        }
+    }
+    if (sock < 0) {
+        ESP_LOGI(TAG, "Peer relay: no connection to %s:%u (region %u)", r->host, r->port, r->conn.region);
+        return ESP_FAIL;
+    }
+    int64_t tls_done_us;
+    return derp_session_open(ml, &r->conn, sock, r->host, &tls_done_us);
+}
+
+static void peer_relay_drain(ml_peer_relay_t *r) {
+    ml_derp_tx_item_t item;
+    while (r->tx_queue && xQueueReceive(r->tx_queue, &item, 0) == pdTRUE) free(item.data);
+}
+
+/* The whole life of one connection. One task reads and writes: this path carries
+ * the introduction to a peer and, for a peer without a direct path, its traffic. */
+static void ml_peer_relay_task(void *arg) {
+    microlink_t *ml = (microlink_t *)arg;
+    ml_peer_relay_t *r = &ml->peer_relay;
+    ml_derp_conn_t *c = &r->conn;
+
+    peer_relay_drain(r);    /* what a sender queued while the last connection ended */
+    if (peer_relay_open(ml) == ESP_OK) {
+        uint32_t rx = 0, tx = 0;
+        r->up_ms = ml_get_time_ms();
+        r->was_up = true;
+        c->last_recv_ms = r->up_ms;
+        c->connected = true;
+        ESP_LOGI(TAG, "Peer relay: region %u up after %llu ms", c->region,
+                 (unsigned long long)(r->up_ms - r->dial_ms));
+        __atomic_store_n(&r->state, ML_PEER_RELAY_UP, __ATOMIC_RELEASE);
+
+        while (!peer_relay_cancelled(ml)) {
+            int ret = poll_derp_read(ml, c);
+            if (ret < 0) break;
+            uint64_t now = ml_get_time_ms();
+            if (ret > 0) {
+                c->last_recv_ms = now;
+                rx++;
+            } else if (now - c->last_recv_ms > ML_DERP_STALE_MS) {
+                ESP_LOGW(TAG, "Peer relay: region %u silent for %d s, closing", c->region, ML_DERP_STALE_MS / 1000);
+                break;
+            }
+            /* Nothing read: wait for something to send, which paces the loop */
+            ml_derp_tx_item_t item;
+            bool ok = true;
+            for (int n = 0; ok && n < 8; n++) {
+                TickType_t wait = (n == 0 && ret == 0) ? pdMS_TO_TICKS(20) : 0;
+                if (xQueueReceive(r->tx_queue, &item, wait) != pdTRUE) break;
+                ok = derp_send_packet(c, item.dest_pubkey, item.data, item.len) == 0;
+                free(item.data);
+                tx++;
+            }
+            if (!ok) break;
+        }
+        ESP_LOGI(TAG, "Peer relay: region %u closed after %llu s (rx=%lu tx=%lu stack_free=%lu)", c->region,
+                 (unsigned long long)((ml_get_time_ms() - r->up_ms) / 1000),
+                 (unsigned long)rx, (unsigned long)tx,
+                 (unsigned long)uxTaskGetStackHighWaterMark(NULL));
+    }
+
+    c->connected = false;
+    derp_conn_close(c);
+    derp_free_saved_session(c);     /* the next connection usually goes to another relay */
+    peer_relay_drain(r);
+    __atomic_store_n(&r->state, ML_PEER_RELAY_DONE, __ATOMIC_RELEASE);
+    ml_task_exiting(ml);
+    vTaskDelete(NULL);
+}
+
+esp_err_t ml_peer_relay_dial(microlink_t *ml, uint16_t region) {
+    ml_peer_relay_t *r = &ml->peer_relay;
+
+    /* Copied: the coord task rewrites the regions when a new DERPMap arrives */
+    r->host[0] = '\0';
+    for (int i = 0; i < ml->derp_region_count && r->host[0] == '\0'; i++) {
+        const ml_derp_region_t *reg = &ml->derp_regions[i];
+        if (reg->region_id != region) continue;
+        for (int n = 0; n < reg->node_count; n++) {
+            const ml_derp_node_t *node = &reg->nodes[n];
+            if (node->stun_only || !node->hostname[0]) continue;
+            strlcpy(r->host, node->hostname, sizeof(r->host));
+            strlcpy(r->ipv4, node->ipv4, sizeof(r->ipv4));
+            r->port = node->derp_port ? node->derp_port : ML_DERP_PORT;
+            break;
+        }
+    }
+    if (r->host[0] == '\0') return ESP_ERR_NOT_FOUND;
+
+    if (heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < ML_PEER_RELAY_MIN_INTERNAL) {
+        return ESP_ERR_NO_MEM;
+    }
+    if (!r->tx_queue) {
+        r->tx_queue = xQueueCreate(ML_PEER_RELAY_QUEUE_DEPTH, sizeof(ml_derp_tx_item_t));
+        if (!r->tx_queue) return ESP_ERR_NO_MEM;
+    }
+
+    r->conn.region = region;
+    r->conn.connected = false;
+    r->close_req = false;
+    r->was_up = false;
+    r->dial_ms = ml_get_time_ms();
+    r->last_data_ms = (uint32_t)r->dial_ms - ML_PEER_RELAY_IDLE_MS;
+    __atomic_store_n(&r->state, ML_PEER_RELAY_DIALING, __ATOMIC_RELEASE);
+    /* Counted before it runs: microlink_stop() waits for it like for the others.
+     * wg_mgr, the only caller, has not signed off itself at this point. */
+    __atomic_add_fetch(&ml->tasks_alive, 1, __ATOMIC_SEQ_CST);
+    if (xTaskCreatePinnedToCore(ml_peer_relay_task, "ml_peer_rly", ML_PEER_RELAY_STACK, ml,
+                                ML_PEER_RELAY_PRIO, NULL, ML_PEER_RELAY_CORE) != pdPASS) {
+        ml_task_exiting(ml);
+        __atomic_store_n(&r->state, ML_PEER_RELAY_IDLE, __ATOMIC_RELEASE);
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}
+
+/* Destroy path: the task is gone by then */
+void ml_peer_relay_free(microlink_t *ml) {
+    ml_peer_relay_t *r = &ml->peer_relay;
+    peer_relay_drain(r);
+    if (r->tx_queue) {
+        vQueueDelete(r->tx_queue);
+        r->tx_queue = NULL;
+    }
+}
+#endif /* CONFIG_ML_DERP_PEER_RELAY */

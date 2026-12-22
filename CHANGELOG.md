@@ -13,6 +13,7 @@ once a `1.0.0` release is cut. While the version is still in the `0.x` range,
 ### Added
 
 - **ESP-IDF 6 support** ([#96](https://github.com/Csontikka/esphome-tailscale/issues/96)). ESPHome 2026.12 builds with ESP-IDF 6.1.1 by default; the `version: 5.5.6` pin is no longer needed. On ESP-IDF 6 the Noise encryption and hashing use the PSA Crypto API (mbedTLS 4), cJSON comes from the component registry, and the WireGuard device is kept in lwIP netif client data, because ESP-IDF 6.1 misreads `netif->state` of interfaces it did not create ([espressif/esp-idf#19263](https://github.com/espressif/esp-idf/issues/19263)). ESP-IDF 5 builds keep the previous code paths. Tested on an ESP32-S3 with PSRAM.
+- **Peers in another DERP region can be contacted** (`derp_peer_regions`, on by default). A peer listens on the relay of its own home region, but the device was only ever connected to the relay of its own. Everything it sent to a peer with another home region ended there ("PeerGone"), so such a peer had no session until it contacted the device, which after a restart could take hours. The device now opens a second relay connection to the peer's region when it has traffic for it, or no direct path to it, and closes it again once there is one; see *Peers in another DERP region* in the README. Needs PSRAM.
 
 ### Fixed
 

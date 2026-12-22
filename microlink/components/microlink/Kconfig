@@ -93,6 +93,22 @@ menu "MicroLink V2 Configuration"
             The blob is PSRAM-backed in memory. Ensure your NVS partition is
             large enough for the configured value.
 
+    config ML_DERP_PEER_RELAY
+        bool "Reach peers that use another home relay"
+        depends on SPIRAM
+        default y
+        help
+            A peer is reachable over DERP at its own home region. Without this
+            the device only talks to its own home region, so a peer with
+            another one cannot be contacted until it contacts the device.
+
+            With it, a second relay connection is opened to the peer's region
+            when it is needed (traffic for the peer, or no direct path to it
+            yet) and closed again once there is a direct path or nothing is
+            relayed any more. One such connection exists at a time. While it
+            is open it uses about 10 KB of internal RAM for its task and a TLS
+            session's buffers. Not used on boards without a PSRAM chip.
+
     config ML_H2_BUFFER_SIZE_KB
         int "HTTP/2 receive buffer size (KB)"
         default 512

@@ -261,7 +261,10 @@ static err_t wg_derp_output_cb(const uint8_t *peer_public_key,
     }
 
     esp_err_t err = ml_derp_queue_send(ml, peer_public_key, data, len);
-    return (err == ESP_OK) ? ERR_OK : ERR_MEM;
+    /* No open relay reaches this peer: lost, like any datagram to a peer that is
+     * away. Not an error, or the WireGuard layer would repeat a keepalive on
+     * every tick. peer_relay_service() opens the relay when there is traffic. */
+    return (err == ESP_OK || err == ESP_ERR_NOT_FOUND) ? ERR_OK : ERR_MEM;
 }
 
 /* Called by wireguard-lwip when sending via external UDP socket (magicsock).
@@ -595,6 +598,14 @@ static int find_peer_by_key(microlink_t *ml, const uint8_t *pubkey) {
         }
     }
     return -1;
+}
+
+/* A relayed packet shows where its sender is connected, so that relay reaches it
+ * (reference client: addDerpPeerRoute). The relay vouches for the source key. */
+static void note_derp_route(microlink_t *ml, const ml_rx_packet_t *pkt) {
+    if (!pkt->via_derp || pkt->via_region == 0) return;
+    int idx = find_peer_by_key(ml, pkt->src_pubkey);
+    if (idx >= 0) ml->peers[idx].derp_route = pkt->via_region;
 }
 
 static int find_peer_by_ip(microlink_t *ml, uint32_t vpn_ip) {
@@ -2208,6 +2219,7 @@ static void process_disco_pong(microlink_t *ml, const ml_rx_packet_t *pkt,
 
 static void process_disco_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
     if (pkt->len < 62) return;  /* magic(6) + key(32) + nonce(24) = 62 minimum */
+    note_derp_route(ml, pkt);
 
     /* Verify DISCO magic */
     if (memcmp(pkt->data, DISCO_MAGIC, 6) != 0) return;
@@ -2416,6 +2428,7 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
              (int)pkt->len, pkt->via_derp,
              pkt->len >= 4 ? pkt->data[0] : -1,
              pkt->src_pubkey[0], pkt->src_pubkey[1], pkt->src_pubkey[2], pkt->src_pubkey[3]);
+    note_derp_route(ml, pkt);
     if (!ml->wg_netif) {
         free(pkt->data);
         return;
@@ -2466,6 +2479,10 @@ static void process_wg_packet(microlink_t *ml, const ml_rx_packet_t *pkt) {
 
 static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
     ml_peer_t *p = &ml->peers[peer_idx];
+
+    /* Goes over a relay only. A peer on a relay we are not connected to gets
+     * it from peer_relay_contact() once we are. */
+    if (ml_derp_route(ml, p) == ML_DERP_ROUTE_NONE) return;
 
     /* Build plaintext: [type(1)][version(1)][endpoints(N * 18)] */
     uint8_t plaintext[2 + 3 * 18];  /* Up to 3 endpoints */
@@ -2600,8 +2617,18 @@ esp_err_t ml_wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
     if (is_up == ERR_OK) return ESP_OK;
 
     /* Path 1: DERP (reliable fallback) */
-    wireguardif_connect_derp(netif, (u8_t)p->wg_peer_index);
-    ESP_LOGW(TAG, "WG handshake triggered (DERP) to %s", p->hostname);
+    if (ml_derp_route(ml, p) == ML_DERP_ROUTE_NONE) {
+        /* Its relay has to be connected first, and peer_relay_service() does
+         * that for a peer with traffic: count this as such. */
+        struct wireguard_device *dev = wireguardif_device(netif);
+        if (dev && p->wg_peer_index < WIREGUARD_MAX_PEERS) {
+            dev->peers[p->wg_peer_index].last_output = wireguard_sys_now();
+        }
+        ESP_LOGI(TAG, "WG handshake to %s waits for its relay (region %u)", p->hostname, p->derp_region);
+    } else {
+        wireguardif_connect_derp(netif, (u8_t)p->wg_peer_index);
+        ESP_LOGW(TAG, "WG handshake triggered (DERP) to %s", p->hostname);
+    }
 
     /* Path 2: Direct UDP (if DISCO has a known endpoint).
      * This wakes the peer's magicsock via receiveIPv4 → noteRecvActivity.
@@ -2842,7 +2869,9 @@ static void disco_periodic_probes(microlink_t *ml) {
             bool first_attempt = !p->derp_fallback_active;
             bool attempt_due = (p->last_derp_attempt_ms == 0) ||
                                (now - p->last_derp_attempt_ms > 30000);
-            if (up != ERR_OK && attempt_due) {
+            /* A peer whose relay is not connected would never see it:
+             * peer_relay_service() connects there first. */
+            if (up != ERR_OK && attempt_due && ml_derp_route(ml, p) != ML_DERP_ROUTE_NONE) {
                 wireguardif_connect_derp(netif, (u8_t)p->wg_peer_index);
                 p->derp_fallback_active = true;
                 p->last_derp_attempt_ms = now;
@@ -2915,6 +2944,223 @@ static void disco_periodic_probes(microlink_t *ml) {
         }
     }
 }
+
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+/* ============================================================================
+ * Peers on another home relay (see ml_peer_relay_t)
+ *
+ * Opens the second relay connection for peers that neither share our home relay
+ * nor are connected to it, introduces us to them, and closes it once they have a
+ * direct path or stay silent. Runs on the wg_mgr task, the owner of the peers.
+ * ========================================================================== */
+
+static bool wg_session_up(microlink_t *ml, const ml_peer_t *p) {
+    return p->wg_peer_index >= 0 &&
+           wireguardif_peer_is_up((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index,
+                                  NULL, NULL) == ERR_OK;
+}
+
+/* The relay of `region` told us that a peer is not connected there. */
+static void process_peer_gone(microlink_t *ml, const ml_rx_packet_t *pkt) {
+    int idx = find_peer_by_key(ml, pkt->src_pubkey);
+    if (idx < 0) return;
+    ml_peer_t *p = &ml->peers[idx];
+    if (p->derp_route == pkt->via_region) p->derp_route = 0;
+    if (p->derp_region == pkt->via_region) p->relay_gone = true;
+}
+
+/* Wants the second connection: online, reachable over no relay we are connected
+ * to or only over the second one, and without a working direct path. */
+static bool peer_relay_wanted(microlink_t *ml, const ml_peer_t *p) {
+    return p->active && p->online && p->netmap_confirmed && p->wg_peer_index >= 0 &&
+           ml_derp_route(ml, p) != ML_DERP_ROUTE_HOME &&
+           !(p->has_direct_path && wg_session_up(ml, p)) &&
+           ml_config_peer_is_allowed(ml->config_httpd, p->vpn_ip);
+}
+
+/* Something on this device is sending to the peer. */
+static bool peer_relay_demand(microlink_t *ml, const ml_peer_t *p) {
+    const struct wireguard_peer *wp = ml_wg_peer(ml, p);
+    return wp && wg_stamp_age_ms(wp->last_output) < ML_PEER_RELAY_DEMAND_MS;
+}
+
+/* The connection to its relay is up: ask for a session and for a direct path. */
+static void peer_relay_contact(microlink_t *ml, int idx, uint64_t now) {
+    ml_peer_t *p = &ml->peers[idx];
+    p->relay_contacted = true;
+    p->relay_gone = false;
+    p->relay_last_ms = now;
+    if (!wg_session_up(ml, p)) {
+        wireguardif_connect_derp((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index);
+        p->derp_fallback_active = true;
+        p->last_derp_attempt_ms = now;
+    }
+    if (!p->has_direct_path) {
+        /* A NAT lets the other side in once it has seen a packet go out to it.
+         * Our pings open ours and the CallMeMaybe makes the peer ping us, which
+         * opens the peer's - after our first pings got there. So the next
+         * upgrade probe comes in 2 s instead of 15 s. */
+        disco_send_call_me_maybe(ml, idx);
+        disco_send_ping_to_peer(ml, idx, true);
+        p->last_upgrade_ms = now - ML_DISCO_UPGRADE_INTERVAL_MS + 2000;
+    }
+    ESP_LOGI(TAG, "Peer relay: contacting %s (region %u)", p->hostname, p->derp_region);
+}
+
+/* Pick the peer to dial for, or -1. Peers with traffic come first and wait
+ * ML_PEER_RELAY_DEMAND_MS between dials, longer when they do not answer; for the
+ * others the time doubles with every dial that brought no direct path. */
+static int peer_relay_next(microlink_t *ml, uint64_t now) {
+    int best = -1;
+    bool best_demand = false;
+    uint64_t best_due = 0;
+    for (int i = 0; i < ml->peer_count; i++) {
+        ml_peer_t *p = &ml->peers[i];
+        if (!p->active) continue;
+        if (!p->online || p->relay_region != p->derp_region) {
+            /* Back online or moved to another relay: start over */
+            p->relay_region = p->derp_region;
+            p->relay_step = 0;
+            p->relay_fails = 0;
+            p->relay_last_ms = 0;
+        }
+        if (!peer_relay_wanted(ml, p)) {
+            if (p->has_direct_path) p->relay_step = 0;  /* if it is lost, dial soon */
+            continue;
+        }
+        bool demand = peer_relay_demand(ml, p);
+        uint64_t wait = (uint64_t)ML_PEER_RELAY_DEMAND_MS << p->relay_fails;
+        uint64_t due = p->peer_added_ms;
+        if (!demand) {
+            wait = (uint64_t)ML_PEER_RELAY_FIRST_MS << p->relay_step;
+            if (wait > ML_PEER_RELAY_BACKOFF_MAX_MS) wait = ML_PEER_RELAY_BACKOFF_MAX_MS;
+            due += ML_PEER_RELAY_FIRST_MS;
+        }
+        if (p->relay_last_ms && p->relay_last_ms + wait > due) due = p->relay_last_ms + wait;
+        if (now < due) continue;
+        if (best < 0 || (demand && !best_demand) || (demand == best_demand && due < best_due)) {
+            best = i;
+            best_demand = demand;
+            best_due = due;
+        }
+    }
+    return best;
+}
+
+static void peer_relay_service(microlink_t *ml) {
+    ml_peer_relay_t *r = &ml->peer_relay;
+    if (!r->enabled || !ml->wg_netif) return;
+
+    uint64_t now = ml_get_time_ms();
+    if (now - r->last_service_ms < 200) return;
+    r->last_service_ms = now;
+
+    /* Without our home relay there is no network, or we are reconnecting */
+    bool home_up = (xEventGroupGetBits(ml->events) & ML_EVT_DERP_CONNECTED) != 0;
+
+    switch (__atomic_load_n(&r->state, __ATOMIC_ACQUIRE)) {
+    case ML_PEER_RELAY_DIALING:
+        if (!home_up) r->close_req = true;
+        break;
+
+    case ML_PEER_RELAY_UP: {
+        if (r->close_req) break;
+        if (!home_up || r->conn.region == ml->derp.region) {
+            r->close_req = true;
+            break;
+        }
+        /* One connection for all other regions: do not hold it for long when a
+         * peer elsewhere has traffic waiting. */
+        bool waiting = false;
+        for (int i = 0; i < ml->peer_count && !waiting; i++) {
+            const ml_peer_t *p = &ml->peers[i];
+            waiting = ml_derp_route(ml, p) == ML_DERP_ROUTE_NONE &&
+                      peer_relay_wanted(ml, p) && peer_relay_demand(ml, p);
+        }
+        uint32_t attempt_ms = waiting ? ML_PEER_RELAY_ATTEMPT_MS / 2 : ML_PEER_RELAY_ATTEMPT_MS;
+        uint32_t idle_ms = waiting ? ML_PEER_RELAY_IDLE_MS / 6 : ML_PEER_RELAY_IDLE_MS;
+
+        bool needed = (uint32_t)now - r->last_data_ms < idle_ms;
+        bool contacted = false;
+        for (int i = 0; i < ml->peer_count; i++) {
+            ml_peer_t *p = &ml->peers[i];
+            if (ml_derp_route(ml, p) != ML_DERP_ROUTE_PEER || !peer_relay_wanted(ml, p)) continue;
+            if (!p->relay_contacted) {
+                needed = true;
+                /* One per round: a handshake costs ~40 ms of X25519 */
+                if (!contacted) peer_relay_contact(ml, i, now);
+                contacted = true;
+            } else if (!p->relay_gone && now - p->relay_last_ms < attempt_ms) {
+                needed = true;
+            }
+        }
+        if (needed) {
+            r->unneeded_ms = 0;
+        } else if (r->unneeded_ms == 0) {
+            r->unneeded_ms = now;
+        } else if (now - r->unneeded_ms > ML_PEER_RELAY_LINGER_MS) {
+            r->close_req = true;
+        }
+        break;
+    }
+
+    case ML_PEER_RELAY_DONE:
+        for (int i = 0; i < ml->peer_count; i++) {
+            ml_peer_t *p = &ml->peers[i];
+            if (!p->active || !p->relay_contacted) continue;
+            p->relay_contacted = false;
+            bool session = wg_session_up(ml, p);
+            ESP_LOGI(TAG, "Peer relay: %s: %s", p->hostname,
+                     !session ? (p->relay_gone ? "not connected to its relay" : "no answer")
+                              : p->has_direct_path ? "direct path" : "session, no direct path");
+            if (session) p->relay_fails = 0;
+            else if (p->relay_fails < ML_PEER_RELAY_DEMAND_STEPS) p->relay_fails++;
+            /* Without a session the WireGuard layer repeats its handshake every
+             * 5 s, now to nowhere. Traffic for the peer starts it again. */
+            struct wireguard_peer *wp = ml_wg_peer(ml, p);
+            if (wp && ml_derp_route(ml, p) == ML_DERP_ROUTE_NONE) wp->active = false;
+        }
+        if (r->was_up) {
+            r->fail_step = 0;
+            r->next_dial_ms = now + 1000;
+        } else {
+            uint64_t wait = (uint64_t)ML_PEER_RELAY_RETRY_MIN_MS << r->fail_step;
+            if (wait < ML_PEER_RELAY_RETRY_MAX_MS) r->fail_step++;
+            else wait = ML_PEER_RELAY_RETRY_MAX_MS;
+            r->next_dial_ms = now + wait;
+        }
+        __atomic_store_n(&r->state, ML_PEER_RELAY_IDLE, __ATOMIC_RELEASE);
+        break;
+
+    case ML_PEER_RELAY_IDLE:
+    default: {
+        if (!home_up || now < r->next_dial_ms) break;
+        int idx = peer_relay_next(ml, now);
+        if (idx < 0) break;
+        uint16_t region = ml->peers[idx].derp_region;
+        r->unneeded_ms = 0;
+        /* Counts as a dial for every peer it is of use to, also when it fails */
+        for (int i = 0; i < ml->peer_count; i++) {
+            ml_peer_t *p = &ml->peers[i];
+            if (p->derp_region != region || !peer_relay_wanted(ml, p)) continue;
+            p->relay_contacted = false;
+            p->relay_last_ms = now;
+            if (((uint64_t)ML_PEER_RELAY_FIRST_MS << p->relay_step) < ML_PEER_RELAY_BACKOFF_MAX_MS) p->relay_step++;
+        }
+        esp_err_t err = ml_peer_relay_dial(ml, region);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Peer relay: connecting to region %u for %s%s", region, ml->peers[idx].hostname,
+                     peer_relay_demand(ml, &ml->peers[idx]) ? " (traffic)" : "");
+        } else {
+            ESP_LOGI(TAG, "Peer relay: region %u for %s not dialled: %s", region, ml->peers[idx].hostname,
+                     err == ESP_ERR_NOT_FOUND ? "no relay for it in the DERPMap" : "not enough internal RAM");
+            r->next_dial_ms = now + ML_PEER_RELAY_RETRY_MIN_MS;
+        }
+        break;
+    }
+    }
+}
+#endif /* CONFIG_ML_DERP_PEER_RELAY */
 
 /* ============================================================================
  * Throughput-collapse diagnostics — periodic state snapshot
@@ -3129,6 +3375,7 @@ void ml_wg_mgr_task(void *arg) {
             for (int i = 0; i < ml->peer_count; i++) {
                 if (!ml->peers[i].active) continue;
                 if (ml->peers[i].has_direct_path) continue;
+                if (ml_derp_route(ml, &ml->peers[i]) == ML_DERP_ROUTE_NONE) continue;
                 disco_send_call_me_maybe(ml, i);
                 cmm_count++;
             }
@@ -3164,6 +3411,12 @@ void ml_wg_mgr_task(void *arg) {
         ml_rx_packet_t disco_pkt;
         for (int n = 0; n < WG_MGR_DISCO_BURST && WG_MGR_BUDGET_LEFT(WG_MGR_DISCO_BUDGET_MS) &&
                         xQueueReceive(ml->disco_rx_queue, &disco_pkt, 0) == pdTRUE; n++) {
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+            if (disco_pkt.peer_gone) {
+                process_peer_gone(ml, &disco_pkt);
+                continue;
+            }
+#endif
             process_disco_packet(ml, &disco_pkt);
             free(disco_pkt.data);
             disco_rx_10s++;
@@ -3208,6 +3461,10 @@ void ml_wg_mgr_task(void *arg) {
                          (unsigned long long)dt);
             }
         }
+
+#ifdef CONFIG_ML_DERP_PEER_RELAY
+        peer_relay_service(ml);
+#endif
 
         /* Re-drain WG RX after the (sometimes 30-66ms) periodic + disco work
          * above. This single task owns both the wg_rx_queue consumer AND the

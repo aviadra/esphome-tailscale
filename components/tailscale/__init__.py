@@ -53,6 +53,7 @@ CONF_NETCHECK_OVERRIDE_THRESHOLD = "netcheck_override_threshold"
 CONF_IPN_VERSION = "ipn_version"
 CONF_NETMAP_BUFFER_KB = "netmap_buffer_kb"
 CONF_DERP_REGION = "derp_region"
+CONF_DERP_PEER_REGIONS = "derp_peer_regions"
 tailscale_ns = cg.esphome_ns.namespace("tailscale")
 TailscaleComponent = tailscale_ns.class_("TailscaleComponent", cg.Component)
 
@@ -110,6 +111,11 @@ CONFIG_SCHEMA = cv.All(
             # the built-in default (4, Frankfurt). A region the tailnet's DERP map
             # does not have falls back to one it has. See the README.
             cv.Optional(CONF_DERP_REGION): cv.int_range(min=1, max=65535),
+            # Contact peers whose home DERP region is another one than ours: opens
+            # a second relay connection to their region while it is needed. Off:
+            # such a peer is out of reach until it contacts this device. Boards
+            # without PSRAM never do it.
+            cv.Optional(CONF_DERP_PEER_REGIONS, default=True): cv.boolean,
         }
     ),
     _validate_derp_choice,
@@ -165,6 +171,10 @@ async def to_code(config):
     if CONF_NETMAP_BUFFER_KB in config:
         add_idf_sdkconfig_option("CONFIG_ML_H2_BUFFER_SIZE_KB", config[CONF_NETMAP_BUFFER_KB])
         add_idf_sdkconfig_option("CONFIG_ML_JSON_BUFFER_SIZE_KB", config[CONF_NETMAP_BUFFER_KB])
+
+    # On by default in microlink's Kconfig, on chips that can have PSRAM
+    if not config[CONF_DERP_PEER_REGIONS]:
+        add_idf_sdkconfig_option("CONFIG_ML_DERP_PEER_RELAY", False)
 
     # Sensors are created via platform YAML files (binary_sensor.py, text_sensor.py, sensor.py)
     # They are auto-loaded and auto-configured - user doesn't need to add them manually
