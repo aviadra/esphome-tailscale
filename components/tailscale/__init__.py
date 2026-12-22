@@ -191,15 +191,10 @@ async def to_code(config):
         add_idf_sdkconfig_option("CONFIG_MBEDTLS_HKDF_C", True)
     else:
         # ESP-IDF 6.1's esp_netif lwIP status hook (netif_callback_fn) runs for
-        # every lwIP netif and, without LWIP_ESP_NETIF_DATA, reads netif->state
-        # as its esp_netif_t. The WireGuard netif's state is the wireguard
-        # device, so bringing it up faults (LoadStoreError) or silently writes
-        # into the device. Bridge support turns on LWIP_ESP_NETIF_DATA: esp_netif
-        # then keeps its pointer in netif client data and skips our netif.
-        add_idf_sdkconfig_option("CONFIG_ESP_NETIF_BRIDGE_EN", True)
-        # esp_netif's bridge glue includes esp_eth_driver.h; ESPHome leaves the
-        # esp_eth component out of the build by default.
-        include_builtin_idf_component("esp_eth")
+        # every lwIP netif and reads a non-NULL netif->state as its esp_netif_t.
+        # With a netif client data slot, wireguard_lwip keeps its device there
+        # and leaves netif->state NULL, so the hook skips the WireGuard netif.
+        add_idf_sdkconfig_option("CONFIG_LWIP_NUM_NETIF_CLIENT_DATA", 1)
 
     # ESPHome defaults CONFIG_LOG_MAXIMUM_LEVEL to ERROR (1), which compiles
     # out all ESP_LOGI/ESP_LOGW calls at the preprocessor level. Raise to INFO
